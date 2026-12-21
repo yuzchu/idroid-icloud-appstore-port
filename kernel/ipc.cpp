@@ -71,8 +71,6 @@ struct Msg {
   uint64_t io_notifier;  // the weak notifier reference carried by an IOKit callback
   uint8_t dest_right, reply_right, voucher_right;
   bool starts_io_interest;  // the first descriptor owns the registration right
-  bool from_kernel;         // the kernel sent it: XNU's kernel security and audit tokens
-  uint8_t* body;
   uint32_t body_len;
   Desc* descs;
   int32_t sender_pid;
@@ -83,18 +81,23 @@ struct Msg {
 
   // A short MIG reply, a port notification or a timer expiry fits in the same arena
   // block as the message. Avoid taking a second size-class lock under the IPC lock.
-  uint8_t small_body[24];
+  union {
+    uint8_t* ext_body;
+    uint8_t small_body[24];
+  };
 
   void init_body(uint32_t len) {
     body_len = len;
-    body = len <= sizeof small_body ? small_body : static_cast<uint8_t*>(shm::alloc_raw(len));
+    if (len > sizeof small_body) ext_body = static_cast<uint8_t*>(shm::alloc_raw(len));
   }
 
-  uint8_t* body_ptr() { return body_len == 0 ? nullptr : body; }
-  const uint8_t* body_ptr() const { return body_len == 0 ? nullptr : body; }
+  uint8_t* body_ptr() { return body_len == 0 ? nullptr : (body_len <= sizeof small_body ? small_body : ext_body); }
+  const uint8_t* body_ptr() const {
+    return body_len == 0 ? nullptr : (body_len <= sizeof small_body ? small_body : ext_body);
+  }
 
   void free_body() {
-    if (body && body != small_body) shm::free(body);
+    if (body_len > sizeof small_body && ext_body) shm::free(ext_body);
   }
 };
 static_assert(sizeof(Msg) <= 112);  // shm's 128-byte class includes a 16-byte header
@@ -869,7 +872,6 @@ void notify(NotifyRef r, uint32_t msgid, uint32_t value) {
   if (!notify_alive(r)) return;
   Msg* m = shm::make<Msg>();
   m->id = msgid;
-  m->from_kernel = true;
   m->dest_right = R_SEND_ONCE;
   m->init_body(12);
   static const uint8_t kNdr[8] = {0, 0, 0, 0, 1, 0, 0, 0};
@@ -1010,10 +1012,9 @@ void notify_send_once(uint32_t id) {
   if (!id || id == kDead || !g->ports[id].used || !g->ports[id].alive) return;
   Msg* m = shm::make<Msg>();
   m->id = 71;
-  m->from_kernel = true;
   m->dest_right = R_SEND_ONCE;
   m->body_len = 0;
-  m->body = nullptr;
+  m->ext_body = nullptr;
   enqueue(id, m);
 }
 
@@ -1148,7 +1149,6 @@ void kill_port(uint32_t id, bool wake_self) {
       p.hook_task = -1;
       Msg* m = shm::make<Msg>();
       m->id = 69;
-      m->from_kernel = true;
       m->bits = 0x80000000u;
       m->dest_right = R_SEND_ONCE;
       m->ndesc = 1;
@@ -1514,7 +1514,11 @@ uint64_t copyin_msg(const uint8_t* buf, uint32_t size, uint32_t bits, uint32_t l
   // Kernel replies and notifications carry the kernel's fixed tokens (fill_trailer). Avoid
   // taking the audit session lock under the IPC lock for a sender we would discard.
   if (sender == Sender::kKernel) {
-    m->from_kernel = true;
+    m->sender_pid = 0;
+    m->sender_uid = m->sender_gid = 0;
+    m->sender_ruid = m->sender_rgid = 0;
+    m->sender_auid = -1;
+    m->sender_asid = 100000;
   } else {
     m->sender_pid = g->tasks[g_task].pid;
     m->sender_uid = proc::cred().euid;
@@ -1849,7 +1853,7 @@ void fill_trailer(uint8_t tr[68], const Msg* m, uint32_t tsize, uint32_t seqno, 
   memcpy(tr + 4, &tsize, 4);
   memcpy(tr + 8, &seqno, 4);
   memcpy(tr + 52, &context, 8);
-  if (m->from_kernel) {
+  if (!m->sender_pid) {
     const int32_t security[2] = {0, 1};
     memcpy(tr + 12, security, 8);
     return;
@@ -1933,7 +1937,7 @@ uint64_t finish_copyout_msg(Msg* m, const CopyoutMeta& meta, uint8_t* out, uint6
       p += desc_size(d.type);
     }
   }
-  if (m->body_len && idroid_guest_write(p, m->body, m->body_len) != 0) return fail();
+  if (m->body_len && idroid_guest_write(p, m->body_ptr(), m->body_len) != 0) return fail();
   uint8_t tr[68] = {};
   uint32_t tsize = trailer_size(options);
   fill_trailer(tr, m, tsize, meta.seqno, meta.context);
@@ -2153,7 +2157,6 @@ bool timer_look(uint32_t id, uint64_t now, uint64_t* next) {
   if (p.deadline <= now) {
     p.armed = false;
     Msg* m = shm::make<Msg>();
-    m->from_kernel = true;
     // mk_timer_expire_msg_t: header + 3 x uint64, zeroed by shm::make above.
     static_assert(sizeof(Msg::small_body) >= 24);
     m->init_body(24);
@@ -4104,7 +4107,6 @@ bool io_interest_notify(uint64_t key, uint32_t msg_id, const void* body, uint32_
   if (notifier.interest_queued) return true;
   Msg* m = shm::make<Msg>();
   m->id = msg_id;
-  m->from_kernel = true;
   m->dest_right = R_SEND;
   m->io_notifier = key;
   if (const uint32_t service = notifier.interest_service) {
